@@ -186,6 +186,7 @@ def ensure_auth_review_schema(db_config: dict[str, Any]) -> None:
         for column, definition in (
             ("concept_start", "INT NULL"),
             ("concept_end", "INT NULL"),
+            ("context_json", "LONGTEXT NULL"),
         ):
             cursor.execute(
                 "SELECT COUNT(*) FROM information_schema.columns "
