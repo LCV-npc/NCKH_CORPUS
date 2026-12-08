@@ -37,7 +37,7 @@ def _configured_path(name: str, default: Path) -> Path:
 DATA_DIR = _configured_path("NCKH_DATA_DIR", PROJECT_DIR.parent / "data")
 DICT_DIR = _configured_path("NCKH_DICTIONARY_DIR", BASE_DIR / "Tu Dien Y Hoc")
 MANIFEST_PATH = DICT_DIR / "manifest_v1.json"
-CONTROLLED_VOCABULARY_PATH = DICT_DIR / "controlled_vocabulary_v1.json"
+HIERARCHY_CROSSWALK_PATH = DICT_DIR / "concept_hierarchy_crosswalk_v1.json"
 ALLOWED_CATEGORIES = {"Bệnh Lý", "Triệu Chứng", "Đông Y / YHCT"}
 COLOR_MAP = {
     "Bệnh Lý": "#86efac",
@@ -327,8 +327,12 @@ def _add(
         "auto_matchable": not is_ambiguous,
         "icd_chapter_code": str(metadata.get("icd_chapter_code") or "").strip(),
         "icd_chapter_name": str(metadata.get("icd_chapter_name") or "").strip(),
-        "rule_score": metadata.get("rule_score"),
-        "score_type": str(metadata.get("score_type") or "").strip(),
+        "icd_main_group_code": str(metadata.get("icd_main_group_code") or "").strip(),
+        "icd_main_group_name": str(metadata.get("icd_main_group_name") or "").strip(),
+        "parent_id": str(metadata.get("parent_id") or "").strip(),
+        "parent_yhhd_term": str(metadata.get("parent_yhhd_term") or "").strip(),
+        "parent_yhct_term": str(metadata.get("parent_yhct_term") or "").strip(),
+        "icd10_code": str(metadata.get("icd10_code") or "").strip(),
         "score_calibrated": _coerce_bool(metadata.get("score_calibrated", False)),
         "is_dagger": _coerce_bool(metadata.get("is_dagger", False)) or "†" in str(code),
         "is_asterisk": _coerce_bool(metadata.get("is_asterisk", False)) or "*" in str(code),
@@ -392,12 +396,57 @@ def _safe_relative_path(base: Path, raw_path: Any, label: str) -> tuple[Path, st
 def _validate_payload(payload: Any, path: Path, expected: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise DictionaryValidationError(f"Artifact {path.name} phải là JSON object.")
-    for field_name in ("schema_version", "dictionary_version", "kind", "entries"):
+    is_hierarchy = isinstance(payload, dict) and payload.get("kind") == "concept_hierarchy_crosswalk"
+    required_payload_fields = ("schema_version", "dictionary_version", "kind", "hierarchy", "crosswalks") if is_hierarchy else ("schema_version", "dictionary_version", "kind", "entries")
+    for field_name in required_payload_fields:
         if field_name not in payload:
             raise DictionaryValidationError(f"Artifact {path.name} thiếu field {field_name!r}.")
     for field_name in ("schema_version", "dictionary_version", "kind"):
         if not str(payload.get(field_name) or "").strip():
             raise DictionaryValidationError(f"Artifact {path.name} có field {field_name!r} rỗng.")
+    if is_hierarchy:
+        hierarchy = payload.get("hierarchy")
+        if not isinstance(hierarchy, dict) or not isinstance(hierarchy.get("nodes"), list) or not isinstance(hierarchy.get("edges"), list):
+            raise DictionaryValidationError(f"Artifact {path.name}.hierarchy không hợp lệ.")
+        nodes = hierarchy["nodes"]
+        edges = hierarchy["edges"]
+        crosswalks = payload.get("crosswalks")
+        if not isinstance(crosswalks, list):
+            raise DictionaryValidationError(f"Artifact {path.name}.crosswalks phải là list.")
+        try:
+            expected_count = int(expected.get("count", -1))
+        except (TypeError, ValueError) as exc:
+            raise DictionaryValidationError(f"Manifest có count không hợp lệ cho {path.name}.") from exc
+        if len(nodes) != expected_count:
+            raise DictionaryValidationError(
+                f"Sai số node cho {path.name}: expected={expected_count}, actual={len(nodes)}"
+            )
+        node_ids = {str(node.get("node_id") or "").strip() for node in nodes if isinstance(node, dict)}
+        if len(node_ids) != len(nodes) or "" in node_ids:
+            raise DictionaryValidationError(f"{path.name} có node_id rỗng hoặc trùng.")
+        for index, edge in enumerate(edges):
+            if not isinstance(edge, dict) or not edge.get("source_id") or not edge.get("target_id") or not edge.get("relation"):
+                raise DictionaryValidationError(f"{path.name}.hierarchy.edges[{index}] không hợp lệ.")
+            if edge["source_id"] not in node_ids or edge["target_id"] not in node_ids:
+                raise DictionaryValidationError(f"{path.name}.hierarchy.edges[{index}] trỏ tới node không tồn tại.")
+        if "controlled_variants" in expected or "controlled_vocabulary" in payload:
+            controlled = payload.get("controlled_vocabulary")
+            if not isinstance(controlled, dict) or controlled.get("kind") != "controlled_vocabulary":
+                raise DictionaryValidationError(f"{path.name}.controlled_vocabulary không hợp lệ.")
+            if controlled.get("dictionary_version") != payload["dictionary_version"]:
+                raise DictionaryValidationError(f"{path.name}.controlled_vocabulary sai phiên bản.")
+            _validate_payload(controlled, path, {"count": expected.get("controlled_variants")})
+            icd_concepts = {
+                node["node_id"] for node in nodes
+                if node.get("source") == "ICD10" and node.get("node_type") == "concept"
+            }
+            for variant in controlled["entries"]:
+                if variant["concept_id"] not in icd_concepts:
+                    raise DictionaryValidationError(
+                        f"{path.name}.controlled_vocabulary trỏ tới node không tồn tại: {variant['concept_id']}"
+                    )
+        return payload
+
     entries = payload["entries"]
     if not isinstance(entries, list):
         raise DictionaryValidationError(f"Artifact {path.name}.entries phải là list.")
@@ -424,7 +473,6 @@ def _validate_payload(payload: Any, path: Path, expected: Mapping[str, Any]) -> 
                 "match_method",
                 "concept_id_source",
                 "entity_type",
-                "rule_id",
                 "status",
             )
             if is_controlled
@@ -457,10 +505,6 @@ def _validate_payload(payload: Any, path: Path, expected: Mapping[str, Any]) -> 
         if is_controlled and not str(entry.get("entity_type") or "").strip():
             raise DictionaryValidationError(
                 f"{path.name}.entries[{index}] có entity_type rỗng."
-            )
-        if is_controlled and not str(entry.get("rule_id") or "").strip():
-            raise DictionaryValidationError(
-                f"{path.name}.entries[{index}] có rule_id rỗng."
             )
         if identifier in seen_ids and not is_controlled:
             raise DictionaryValidationError(f"Trùng Concept ID {identifier!r} trong {path.name}.")
@@ -530,6 +574,16 @@ def _chapter_metadata(entry: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _main_group_metadata(entry: Mapping[str, Any]) -> dict[str, str]:
+    group = entry.get("main_group")
+    if not isinstance(group, Mapping):
+        return {"icd_main_group_code": "", "icd_main_group_name": ""}
+    return {
+        "icd_main_group_code": str(group.get("code") or "").strip(),
+        "icd_main_group_name": str(group.get("name") or "").strip(),
+    }
+
+
 def _load_icd(state: _MutableDictionary, entries: list[dict[str, Any]]) -> None:
     for entry in entries:
         if not entry.get("active_for_ner"):
@@ -547,6 +601,7 @@ def _load_icd(state: _MutableDictionary, entries: list[dict[str, Any]]) -> None:
             "canonical_term": entry.get("canonical_term"),
             "ambiguous": bool(entry.get("ambiguous")),
             **_chapter_metadata(entry),
+            **_main_group_metadata(entry),
         }
         _add(
             state,
@@ -596,6 +651,10 @@ def _load_yhct(state: _MutableDictionary, entries: list[dict[str, Any]]) -> None
                 "display_code": entry.get("display_code"),
                 "canonical_term": entry.get("canonical_term"),
                 "ambiguous": ambiguous,
+                "parent_id": entry.get("parent_id"),
+                "parent_yhhd_term": entry.get("parent_yhhd_term"),
+                "parent_yhct_term": entry.get("parent_yhct_term"),
+                "icd10_code": entry.get("icd10_code"),
             }
             _add(state, entry["canonical_term"], "Đông Y / YHCT", entry["code"], entry["canonical_term"], "yhct", **common)
             _add(state, entry.get("yhct_term", ""), "Đông Y / YHCT", entry["code"], entry["canonical_term"], "yhct", alias_type="alias", **common)
@@ -623,6 +682,9 @@ def _load_yhct(state: _MutableDictionary, entries: list[dict[str, Any]]) -> None
             "canonical_term": form,
             "alias_type": "clinical_form",
             "ambiguous": ambiguous,
+            "parent_id": entry.get("parent_id"),
+            "parent_yhhd_term": entry.get("parent_yhhd_term"),
+            "parent_yhct_term": entry.get("parent_yhct_term"),
         }
         if len(form_codes[normalize_match_text(form)]) == 1:
             _add(state, form, "Đông Y / YHCT", entry["code"], form, "yhct", **common)
@@ -676,11 +738,6 @@ def _load_controlled_grammar_variants(
                 canonical_term=item.get("canonical_term"),
                 case_sensitive=item.get("case_sensitive", False),
                 allow_accentless=item.get("allow_accentless", False),
-                rule_score=item.get("rule_score"),
-                score_type=item.get("score_type"),
-                score_calibrated=item.get("score_calibrated", False),
-                icd_chapter_code=item.get("icd_chapter_code"),
-                icd_chapter_name=item.get("icd_chapter_name"),
             )
         return
 
@@ -694,14 +751,14 @@ def _load_controlled_grammar_variants(
     ]
     variants: dict[tuple[str, str, str], dict[str, Any]] = {}
     variant_rules = (
-        ("các ", "grammar_variant", 0.98),
-        ("những ", "grammar_variant", 0.98),
-        ("bệnh lý ", "headword_variant", 0.97),
+        ("các ", "grammar_variant"),
+        ("những ", "grammar_variant"),
+        ("bệnh lý ", "headword_variant"),
     )
     for info in source_entries:
         canonical = str(info.get("canonical_term") or info.get("label_vn") or "").strip()
         canonical_key = normalize_match_text(canonical)
-        for prefix, alias_type, rule_score in variant_rules:
+        for prefix, alias_type in variant_rules:
             if not canonical_key.startswith(prefix):
                 continue
             variant = canonical[len(prefix):].strip()
@@ -716,7 +773,6 @@ def _load_controlled_grammar_variants(
                     "info": info,
                     "canonical": canonical,
                     "alias_type": alias_type,
-                    "rule_score": rule_score,
                 },
             )
 
@@ -738,8 +794,6 @@ def _load_controlled_grammar_variants(
             icd_chapter_name=info.get("icd_chapter_name"),
             case_sensitive=False,
             allow_accentless=False,
-            rule_score=item["rule_score"],
-            score_type="heuristic",
             score_calibrated=False,
         )
 
@@ -759,8 +813,6 @@ def _build_accentless_index(state: _MutableDictionary) -> None:
             continue
         chosen = dict(sorted(entries, key=lambda item: (-len(item[0]), item[0]))[0][1])
         chosen["alias_type"] = "accentless"
-        chosen["rule_score"] = chosen.get("rule_score") or 0.94
-        chosen["score_type"] = "heuristic"
         chosen["score_calibrated"] = False
         state.accentless_term_candidates[no_tone] = [chosen]
         state.accentless_term_dict[no_tone] = chosen
@@ -872,8 +924,6 @@ def _apply_runtime_aliases(state: _MutableDictionary, rows: tuple[dict[str, Any]
             canonical_term=row["canonical_term"] or base.get("canonical_term") or alias,
             icd_chapter_code=base.get("icd_chapter_code"),
             icd_chapter_name=base.get("icd_chapter_name"),
-            rule_score=base.get("rule_score"),
-            score_type=base.get("score_type") or "heuristic",
             score_calibrated=base.get("score_calibrated", False),
         )
         if loaded:
@@ -909,6 +959,7 @@ def _build_snapshot(alias_rows: tuple[dict[str, Any], ...], *, rebuild_artifacts
             "icd10": "icd10_vietnam",
             "yhct": "yhct_clinical_forms",
             "controlled_vocabulary": "controlled_vocabulary",
+            "hierarchy_crosswalk": "concept_hierarchy_crosswalk",
         }
         expected_kind = expected_kinds.get(key)
         if expected_kind and payload.get("kind") != expected_kind:
@@ -923,7 +974,11 @@ def _build_snapshot(alias_rows: tuple[dict[str, Any], ...], *, rebuild_artifacts
             "count": len(payload.get("entries") or []),
         }
 
-    versions = {artifact_payloads[key].get("dictionary_version") for key in ("icd10", "yhct")}
+    versions = {
+        artifact_payloads[key].get("dictionary_version")
+        for key in artifact_payloads
+        if key in {"icd10", "yhct", "controlled_vocabulary", "hierarchy_crosswalk"}
+    }
     manifest_version = str(manifest.get("dictionary_version") or "").strip()
     if not manifest_version or versions != {manifest_version}:
         raise DictionaryValidationError(
@@ -936,7 +991,12 @@ def _build_snapshot(alias_rows: tuple[dict[str, Any], ...], *, rebuild_artifacts
     state = _MutableDictionary()
     _load_icd(state, artifact_payloads["icd10"]["entries"])
     _load_yhct(state, artifact_payloads["yhct"]["entries"])
-    _load_controlled_grammar_variants(state, artifact_payloads.get("controlled_vocabulary"))
+    hierarchy = artifact_payloads.get("hierarchy_crosswalk", {})
+    controlled = hierarchy.get("controlled_vocabulary")
+    controlled_artifact = "hierarchy_crosswalk" if controlled is not None else "controlled_vocabulary"
+    if controlled is None:
+        controlled = artifact_payloads.get("controlled_vocabulary")
+    _load_controlled_grammar_variants(state, controlled)
     _apply_runtime_aliases(state, alias_rows, manifest_version)
     _build_accentless_index(state)
     max_words, max_words_by_first_token = _build_indexes(state)
@@ -975,7 +1035,9 @@ def _build_snapshot(alias_rows: tuple[dict[str, Any], ...], *, rebuild_artifacts
         "manifest_file": MANIFEST_PATH.name,
         "manifest_sha256": manifest_sha256,
         "artifacts": artifact_metadata,
-        "controlled_vocabulary_file": artifact_metadata.get("controlled_vocabulary", {}).get("file"),
+        "controlled_vocabulary_file": artifact_metadata.get(controlled_artifact, {}).get("file"),
+        "hierarchy_crosswalk_file": artifact_metadata.get("hierarchy_crosswalk", {}).get("file"),
+        "hierarchy_crosswalk_counts": hierarchy.get("counts", {}),
         "source_files": {"icd10": icd_source, "yhct": yhct_source},
         "scope": list(manifest.get("scope") or []),
         "alias_rows_sha256": _alias_rows_hash(alias_rows),
@@ -984,7 +1046,6 @@ def _build_snapshot(alias_rows: tuple[dict[str, Any], ...], *, rebuild_artifacts
         "rejected_aliases": state.alias_rejected,
         "invalid_category_count": len(state.invalid_categories),
         "invalid_category_samples": state.invalid_categories[:20],
-        "rule_score_type": "heuristic",
         "score_calibrated": False,
     }
     return DictSnapshot(

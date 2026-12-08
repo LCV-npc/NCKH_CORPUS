@@ -40,22 +40,40 @@ ICD_SOURCE = DATA_DIR / "phu-lu-c-1-danh-mu-c-icd-10-thay-the-dmdc-phie-n-ba-n-6
 YHCT_SOURCE = DATA_DIR / "PhuLuc1.pdf"
 ICD_OUTPUT = DICT_DIR / "icd10_v1.json"
 YHCT_OUTPUT = DICT_DIR / "yhct_v1.json"
-CONTROLLED_OUTPUT = DICT_DIR / "controlled_vocabulary_v1.json"
+HIERARCHY_OUTPUT = DICT_DIR / "concept_hierarchy_crosswalk_v1.json"
 MANIFEST_OUTPUT = DICT_DIR / "manifest_v1.json"
 
 SCHEMA_VERSION = "1.1"
 DICTIONARY_VERSION = "2026.11.14-cv2"
 CONTROLLED_VARIANT_RULES = (
-    ("các ", "grammar_variant", "remove_cac_prefix", 0.98),
-    ("những ", "grammar_variant", "remove_nhung_prefix", 0.98),
-    # ICD-10 Vietnamese labels sometimes carry the catalog headword
-    # ``Bệnh lý`` while abstracts use the shorter, still complete disease
-    # phrase (for example ``tăng huyết áp``).  This remains a deterministic
-    # controlled variant; it is not substring or semantic matching.
-    ("bệnh lý ", "headword_variant", "remove_benh_ly_prefix", 0.97),
+    ("các ", "grammar_variant"),
+    ("những ", "grammar_variant"),
+    ("bệnh lý ", "headword_variant"),
 )
 CONTROLLED_VARIANT_PREFIXES = tuple(rule[0] for rule in CONTROLLED_VARIANT_RULES)
 CONTROLLED_VARIANT_MIN_TOKENS = 2
+# The source workbook uses older insulin-dependence labels for these categories.
+# See WHO ICD-10 (2019), E10 and E11. Use the category IDs, not complication codes.
+CONTROLLED_TYPE_TERMS = {
+    "ICD10:E10:base": "Đái tháo đường típ 1",
+    "ICD10:E11:base": "Đái tháo đường típ 2",
+}
+_TYPE_MARKER = re.compile(r"\b(típ|týp)\s+(iv|iii|ii|i|[1-4])\b", re.IGNORECASE)
+_TYPE_NUMERALS = {"i": "1", "ii": "2", "iii": "3", "iv": "4"}
+
+
+def _type_spellings(term: str) -> set[str]:
+    match = _TYPE_MARKER.search(term)
+    if not match:
+        return set()
+    numeral = match[2].casefold()
+    arabic = _TYPE_NUMERALS.get(numeral, numeral)
+    roman = next(key.upper() for key, value in _TYPE_NUMERALS.items() if value == arabic)
+    return {
+        term[:match.start()] + f"{spelling} {number}" + term[match.end():]
+        for spelling in ("típ", "týp")
+        for number in (arabic, roman)
+    }
 
 
 def _sha256(path: Path) -> str: #Hàm nhận vào đường dẫn file và trả về chuỗi SHA-256.
@@ -355,39 +373,48 @@ def build_controlled_vocabulary(
 
     The controlled vocabulary is a derived artifact: it may change the text
     surface that is matched, but it never introduces a new Concept ID.  This
-    first version intentionally supports only omission of a leading Vietnamese
-    determiner from a complete multi-word canonical term.
+    rules cover leading prefixes and controlled spellings of numbered types.
     """
     # The controlled vocabulary for the NER training corpus intentionally uses
     # ICD-10 as its only Concept authority.  YHCT remains available to the
     # runtime dictionary, but cannot introduce a surface-to-concept mapping in
     # this corpus artifact.
     del yhct
-    sources = (("ICD10", "icd10_v1.json", icd),)
+    sources = (("ICD10", icd),)
     variants: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    for concept_source, dictionary_file, payload in sources:
+    for concept_source, payload in sources:
         for entry in payload.get("entries", []):
             if not entry.get("active_for_ner") or entry.get("ambiguous"):
                 continue
             canonical = _clean(entry.get("canonical_term"))
             canonical_key = _normalize_match_text(canonical)
-            for prefix, match_method, rule_id, rule_score in CONTROLLED_VARIANT_RULES:
-                if not canonical_key.startswith(prefix):
-                    continue
-                variant = canonical[len(prefix):].strip()
+            concept_id = _clean(entry.get("id"))
+            forms = [
+                (canonical[len(prefix):].strip(), method)
+                for prefix, method in CONTROLLED_VARIANT_RULES
+                if canonical_key.startswith(prefix)
+            ]
+            spelling_sources = [canonical, *(form for form, _ in forms)]
+            if concept_id in CONTROLLED_TYPE_TERMS:
+                spelling_sources.append(CONTROLLED_TYPE_TERMS[concept_id])
+            forms.extend(
+                (form, "type_spelling_variant")
+                for term in spelling_sources
+                for form in sorted(_type_spellings(term))
+                if _normalize_match_text(form) != canonical_key
+            )
+            for variant, match_method in forms:
                 normalized_variant = _normalize_match_text(variant)
                 if len(normalized_variant.split()) < CONTROLLED_VARIANT_MIN_TOKENS:
                     continue
 
-                concept_id = _clean(entry.get("id"))
                 category = _clean(entry.get("category")) or "Bệnh Lý"
                 identity = (normalized_variant, concept_id, category)
                 variants.setdefault(
                     identity,
                     {
                         "surface_form": variant,
-                        "normalized_form": normalized_variant,
                         "canonical_term": canonical,
                         "concept_id": concept_id,
                         "concept_id_source": concept_source,
@@ -397,26 +424,17 @@ def build_controlled_vocabulary(
                         "entity_type": "DISEASE" if category == "Bệnh Lý" else "SYMPTOM",
                         "category": category,
                         "match_method": match_method,
-                        "rule_id": rule_id,
-                        "rule_score": rule_score,
-                        "score_type": "heuristic",
-                        "score_calibrated": False,
                         "case_sensitive": False,
                         "allow_accentless": False,
                         "active_for_ner": True,
                         "ambiguous": False,
                         "status": "ACTIVE",
-                        "dictionary_source": dictionary_file,
-                        "source_concept_id": concept_id,
-                        "icd_chapter_code": _clean((entry.get("chapter") or {}).get("code")) if isinstance(entry.get("chapter"), dict) else "",
-                        "icd_chapter_name": _clean((entry.get("chapter") or {}).get("name")) if isinstance(entry.get("chapter"), dict) else "",
-                        "dictionary_file": dictionary_file,
                     },
                 )
 
     entries = sorted(
         variants.values(),
-        key=lambda item: (item["normalized_form"], item["concept_id"], item["category"]),
+        key=lambda item: (item["surface_form"], item["concept_id"], item["category"]),
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -424,7 +442,7 @@ def build_controlled_vocabulary(
         "kind": "controlled_vocabulary",
         "source": {
             "dictionaries": ["icd10_v1.json"],
-            "rule": "omit_leading_controlled_prefix",
+            "rule": "controlled_prefix_and_type_spelling",
         },
         "rules": {
             "allowed_prefixes": list(CONTROLLED_VARIANT_PREFIXES),
@@ -432,12 +450,11 @@ def build_controlled_vocabulary(
                 {
                     "prefix": prefix,
                     "match_method": match_method,
-                    "rule_id": rule_id,
-                    "rule_score": rule_score,
                 }
-                for prefix, match_method, rule_id, rule_score in CONTROLLED_VARIANT_RULES
+                for prefix, match_method in CONTROLLED_VARIANT_RULES
             ],
             "minimum_variant_tokens": CONTROLLED_VARIANT_MIN_TOKENS,
+            "type_spellings": {"markers": ["típ", "týp"], "roman_to_arabic": _TYPE_NUMERALS},
             "ambiguous_entries": "excluded",
             "fuzzy_or_semantic_matching": "excluded",
             "concept_authority": "icd10_v1.json",
@@ -447,15 +464,200 @@ def build_controlled_vocabulary(
     }
 
 
+def _compact_code(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
+
+
+def build_hierarchy_crosswalk(
+    icd: dict[str, Any],
+    yhct: dict[str, Any],
+) -> dict[str, Any]:
+    """Build traceable hierarchy edges and source-backed crosswalk rows.
+
+    ICD hierarchy edges come only from the chapter and main-group columns in
+    the official workbook.  YHCT parent/clinical-form edges and ICD-10 codes
+    come only from the official YHCT appendix.  No external mapping is
+    inferred; the artifact exposes an empty external-crosswalk slot instead.
+    """
+    controlled = build_controlled_vocabulary(icd, yhct)
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+    edge_keys: set[tuple[str, str, str]] = set()
+
+    def add_node(node_id: str, **payload: Any) -> None:
+        if not node_id:
+            return
+        nodes.setdefault(node_id, {"node_id": node_id, **payload})
+
+    def add_edge(source_id: str, target_id: str, relation: str, evidence: str) -> None:
+        key = (source_id, target_id, relation)
+        if not source_id or not target_id or key in edge_keys:
+            return
+        edge_keys.add(key)
+        edges.append({
+            "source_id": source_id,
+            "target_id": target_id,
+            "relation": relation,
+            "evidence": evidence,
+        })
+
+    code_to_icd_ids: defaultdict[str, list[str]] = defaultdict(list)
+    chapter_nodes: dict[str, str] = {}
+    group_nodes: dict[str, str] = {}
+    for entry in icd.get("entries", []):
+        concept_id = _clean(entry.get("id"))
+        chapter = entry.get("chapter") if isinstance(entry.get("chapter"), dict) else {}
+        group = entry.get("main_group") if isinstance(entry.get("main_group"), dict) else {}
+        chapter_code = _clean(chapter.get("code"))
+        group_code = _clean(group.get("code"))
+        if chapter_code:
+            chapter_id = f"ICD10:CHAPTER:{chapter_code}"
+            chapter_nodes.setdefault(chapter_code, chapter_id)
+            add_node(
+                chapter_id,
+                node_type="classification_group",
+                source="ICD10",
+                code=chapter_code,
+                canonical_term=_clean(chapter.get("name")),
+                level="chapter",
+                active_for_ner=True,
+            )
+        if group_code:
+            group_id = f"ICD10:GROUP:{group_code}"
+            group_nodes.setdefault(group_code, group_id)
+            add_node(
+                group_id,
+                node_type="classification_group",
+                source="ICD10",
+                code=group_code,
+                canonical_term=_clean(group.get("name")),
+                level="main_group",
+                active_for_ner=True,
+            )
+        add_node(
+            concept_id,
+            node_type="concept",
+            source="ICD10",
+            code=_clean(entry.get("code")),
+            display_code=_clean(entry.get("display_code")),
+            canonical_term=_clean(entry.get("canonical_term")),
+            name_en=_clean(entry.get("name_en")),
+            entity_type=_clean(entry.get("category")),
+            active_for_ner=bool(entry.get("active_for_ner")),
+            provenance=entry.get("source") or {},
+            parents=[],
+        )
+        if concept_id:
+            code_to_icd_ids[_compact_code(entry.get("code"))].append(concept_id)
+        if chapter_code and group_code:
+            add_edge(group_nodes[group_code], chapter_nodes[chapter_code], "part_of", "ICD10:chapter_and_main_group")
+        if concept_id and group_code:
+            add_edge(concept_id, group_nodes[group_code], "part_of", "ICD10:main_group")
+
+    for entry in yhct.get("entries", []):
+        node_id = _clean(entry.get("id"))
+        parent_id = _clean(entry.get("parent_id"))
+        add_node(
+            node_id,
+            node_type="concept",
+            source="YHCT",
+            code=_clean(entry.get("code")),
+            display_code=_clean(entry.get("display_code")),
+            canonical_term=_clean(entry.get("canonical_term")),
+            entity_type=_clean(entry.get("category")),
+            record_type=_clean(entry.get("record_type")),
+            active_for_ner=bool(entry.get("active_for_ner")),
+            provenance=entry.get("source") or {},
+            parents=[parent_id] if parent_id else [],
+        )
+        if parent_id:
+            add_edge(parent_id, node_id, "has_clinical_form", "YHCT:parent_id")
+
+    crosswalks: list[dict[str, Any]] = []
+    for entry in yhct.get("entries", []):
+        if entry.get("record_type") != "base":
+            continue
+        source_id = _clean(entry.get("id"))
+        source_code = _clean(entry.get("icd10_code"))
+        candidates = code_to_icd_ids.get(_compact_code(source_code), [])
+        row: dict[str, Any] = {
+            "source_id": source_id,
+            "source_system": "YHCT",
+            "source_code": _clean(entry.get("code")),
+            "target_system": "ICD10",
+            "target_code": source_code,
+            "relation": "maps_to",
+            "mapping_type": "explicit_source_code",
+            "status": "VERIFIED_SOURCE" if len(candidates) == 1 else (
+                "AMBIGUOUS_TARGET" if candidates else "UNRESOLVED_TARGET"
+            ),
+            "evidence": {
+                "document": (entry.get("source") or {}).get("document", ""),
+                "page": (entry.get("source") or {}).get("page"),
+                "field": "icd10_code",
+            },
+        }
+        if len(candidates) == 1:
+            row["target_id"] = candidates[0]
+        elif candidates:
+            row["candidate_target_ids"] = sorted(candidates)
+        crosswalks.append(row)
+
+    verified = sum(row["status"] == "VERIFIED_SOURCE" for row in crosswalks)
+    for node in nodes.values():
+        node.setdefault("parents", [])
+        node.setdefault("children", [])
+    for edge in edges:
+        source_node = nodes[edge["source_id"]]
+        target_node = nodes[edge["target_id"]]
+        if edge["target_id"] not in source_node["children"]:
+            source_node["children"].append(edge["target_id"])
+        if edge["source_id"] not in target_node["parents"]:
+            target_node["parents"].append(edge["source_id"])
+    for node in nodes.values():
+        node["parents"] = sorted(node["parents"])
+        node["children"] = sorted(node["children"])
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "dictionary_version": DICTIONARY_VERSION,
+        "kind": "concept_hierarchy_crosswalk",
+        "source": {
+            "dictionaries": ["icd10_v1.json", "yhct_v1.json"],
+            "mapping_policy": "source_explicit_only",
+        },
+        "hierarchy": {
+            "relations": ["part_of", "has_clinical_form"],
+            "nodes": sorted(nodes.values(), key=lambda item: item["node_id"]),
+            "edges": sorted(edges, key=lambda item: (item["source_id"], item["target_id"], item["relation"])),
+        },
+        "crosswalks": crosswalks,
+        "controlled_vocabulary": controlled,
+        "external_crosswalks": {
+            "status": "NOT_CONFIGURED",
+            "policy": "Do not infer mappings without an authoritative source and review.",
+            "entries": [],
+        },
+        "counts": {
+            "nodes": len(nodes),
+            "edges": len(edges),
+            "crosswalks": len(crosswalks),
+            "controlled_variants": len(controlled["entries"]),
+            "verified_crosswalks": verified,
+            "ambiguous_crosswalks": sum(row["status"] == "AMBIGUOUS_TARGET" for row in crosswalks),
+            "unresolved_crosswalks": sum(row["status"] == "UNRESOLVED_TARGET" for row in crosswalks),
+        },
+    }
+
+
 def build_all() -> dict[str, Any]:
     icd = build_icd10()
     yhct = build_yhct()
-    controlled = build_controlled_vocabulary(icd, yhct)
+    hierarchy_crosswalk = build_hierarchy_crosswalk(icd, yhct)
     generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     _atomic_json(ICD_OUTPUT, icd)
     _atomic_json(YHCT_OUTPUT, yhct)
-    _atomic_json(CONTROLLED_OUTPUT, controlled)
+    _atomic_json(HIERARCHY_OUTPUT, hierarchy_crosswalk)
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -465,10 +667,11 @@ def build_all() -> dict[str, Any]:
         "files": {
             "icd10": {"path": ICD_OUTPUT.name, "sha256": _sha256(ICD_OUTPUT), "count": len(icd["entries"])},
             "yhct": {"path": YHCT_OUTPUT.name, "sha256": _sha256(YHCT_OUTPUT), "count": len(yhct["entries"])},
-            "controlled_vocabulary": {
-                "path": CONTROLLED_OUTPUT.name,
-                "sha256": _sha256(CONTROLLED_OUTPUT),
-                "count": len(controlled["entries"]),
+            "hierarchy_crosswalk": {
+                "path": HIERARCHY_OUTPUT.name,
+                "sha256": _sha256(HIERARCHY_OUTPUT),
+                "count": len(hierarchy_crosswalk["hierarchy"]["nodes"]),
+                "controlled_variants": hierarchy_crosswalk["counts"]["controlled_variants"],
             },
         },
     }

@@ -22,6 +22,7 @@ from core.ner_engine import ner_with_fuzzy, run_ner
 from core.ner_dict import (
     DICT_DIR,
     DictionaryError,
+    HIERARCHY_CROSSWALK_PATH,
     MANIFEST_PATH,
     get_dictionary_runtime_status,
     get_snapshot,
@@ -70,6 +71,17 @@ _runtime_aliases_initialized = False
 MAX_API_TEXT_CHARS = 200_000
 MAX_AI_LABEL_PAYLOAD_CHARS = 2_000_000
 MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+def _safe_json_object(value: Any) -> dict[str, Any]:
+    """Decode optional JSON metadata without breaking legacy rows."""
+    if not value:
+        return {}
+    try:
+        decoded = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
 
 def init_router(db_config: dict, output_folder: str) -> None:
     """Khởi tạo các biến cấu hình cho router."""
@@ -743,8 +755,6 @@ def ner_endpoint(req: NerRequest, _: dict[str, Any] = Depends(_require_admin)):
                 "concept_id_source": e.get("concept_id_source", ""),
                 "icd_label_vn": e.get("icd_label_vn", ""),
                 "matched_by":   e.get("matched_by", "exact"),
-                "rule_score":   e.get("rule_score", e.get("confidence")),
-                "score_type":   e.get("score_type", "heuristic"),
                 "score_calibrated": e.get("score_calibrated", False),
                 "confidence":   e.get("confidence", 1.0),
                 "icd_chapter_code": e.get("icd_chapter_code", ""),
@@ -1376,8 +1386,7 @@ def save_highlight_endpoint(req: SaveHighlightRequest, _: dict[str, Any] = Depen
                     code,
                     entity.get("concept_id") or code,
                     entity.get("matched_by") or "exact",
-                    entity.get("rule_score", entity.get("confidence")),
-                    entity.get("score_type") or "heuristic",
+                    entity.get("confidence"),
                     dictionary_info.get("dictionary_version"),
                     dictionary_info.get("snapshot_generation"),
                     dictionary_info.get("manifest_sha256"),
@@ -1386,15 +1395,22 @@ def save_highlight_endpoint(req: SaveHighlightRequest, _: dict[str, Any] = Depen
                     entity.get("icd_chapter_name") or None,
                     entity.get("start"),
                     entity.get("end"),
+                    json.dumps({
+                        "assertion": entity.get("assertion", "PRESENT"),
+                        "certainty": entity.get("certainty", "CERTAIN"),
+                        "experiencer": entity.get("experiencer", "PATIENT"),
+                        "context_confidence": entity.get("context_confidence", 0.95),
+                        "context_cues": entity.get("context_cues", []),
+                    }, ensure_ascii=False),
                 ))
 
         if rows:
             cursor.executemany(
                 "INSERT INTO extracted_concepts "
                 "(article_id, concept_name, concept_type, concept_code, concept_id, "
-                "match_method, confidence_score, score_type, dictionary_version, "
+                "match_method, confidence_score, dictionary_version, "
                 "dictionary_generation, manifest_sha256, alias_rows_sha256, "
-                "icd_chapter_code, icd_chapter_name, concept_start, concept_end) "
+                "icd_chapter_code, icd_chapter_name, concept_start, concept_end, context_json) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 rows,
             )
@@ -1451,6 +1467,29 @@ def get_dictionary_status(_: dict[str, Any] = Depends(_require_admin)):
     return get_dictionary_runtime_status()
 
 
+@router.get("/api/dictionary/hierarchy")
+def get_dictionary_hierarchy(_: dict[str, Any] = Depends(_require_admin)):
+    """Return validated hierarchy and source-backed crosswalk metadata."""
+    try:
+        runtime_status = get_dictionary_runtime_status()
+        if not runtime_status.get("hierarchy_crosswalk_file") or not HIERARCHY_CROSSWALK_PATH.is_file():
+            raise HTTPException(404, "Artifact hierarchy/crosswalk chưa được tạo.")
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        spec = (manifest.get("files") or {}).get("hierarchy_crosswalk") or {}
+        expected_hash = str(spec.get("sha256") or "")
+        actual_hash = hashlib.sha256(HIERARCHY_CROSSWALK_PATH.read_bytes()).hexdigest()
+        if not expected_hash or actual_hash != expected_hash:
+            raise HTTPException(503, "Artifact hierarchy/crosswalk không khớp checksum manifest.")
+        payload = json.loads(HIERARCHY_CROSSWALK_PATH.read_text(encoding="utf-8"))
+        return payload
+    except HTTPException:
+        raise
+    except DictionaryError as exc:
+        raise _dictionary_unavailable(exc) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(500, f"Không đọc được hierarchy/crosswalk: {exc}") from exc
+
+
 @router.post("/api/dictionary/alias-candidates/discover")
 def discover_dictionary_aliases(
     req: AliasDiscoveryRequest,
@@ -1488,10 +1527,10 @@ def discover_dictionary_aliases(
                     (surface_form, concept_id, canonical_term, concept_code,
                      concept_type, alias_type, discovery_source, evidence_json,
                      match_method, confidence_score, uncertainty_score,
-                     case_sensitive, allow_accentless, score_type,
+                     case_sensitive, allow_accentless,
                      occurrence_count, document_frequency, context_json,
                      dictionary_version, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     concept_id = VALUES(concept_id),
                     canonical_term = VALUES(canonical_term),
@@ -1504,7 +1543,6 @@ def discover_dictionary_aliases(
                     uncertainty_score = VALUES(uncertainty_score),
                     case_sensitive = VALUES(case_sensitive),
                     allow_accentless = VALUES(allow_accentless),
-                    score_type = VALUES(score_type),
                     occurrence_count = VALUES(occurrence_count),
                     document_frequency = VALUES(document_frequency),
                     context_json = VALUES(context_json),
@@ -1521,7 +1559,7 @@ def discover_dictionary_aliases(
                     item["concept_code"], item["concept_type"], item["alias_type"],
                     item["discovery_source"], json.dumps(item["evidence"], ensure_ascii=False),
                     match_method, item["confidence_score"], item["uncertainty_score"],
-                    False, False, "heuristic",
+                    False, False,
                     item["occurrence_count"], item["document_frequency"],
                     json.dumps({
                         "mi_score": item["mi_score"],
@@ -1596,7 +1634,7 @@ def list_dictionary_aliases(
             SELECT id, surface_form, concept_id, canonical_term, concept_code,
                    concept_type, alias_type, discovery_source, evidence_json,
                    match_method, confidence_score, uncertainty_score,
-                   case_sensitive, allow_accentless, score_type,
+                   case_sensitive, allow_accentless,
                    occurrence_count, document_frequency, context_json,
                    dictionary_version,
                    status, reviewed_by, reviewed_at, created_at, updated_at
@@ -1683,11 +1721,16 @@ def get_article_detail(article_id: int, _: dict[str, Any] = Depends(_require_adm
         if not article:
             raise HTTPException(404, f"Không tìm thấy bài báo id={article_id}")
         cursor.execute(
-            "SELECT concept_name AS name, concept_type AS type, concept_code AS code "
+            "SELECT concept_name AS name, concept_type AS type, concept_code AS code, context_json "
             "FROM extracted_concepts WHERE article_id = %s ORDER BY id",
             (article_id,),
         )
         article["matched_concepts"] = cursor.fetchall()
+        for item in article["matched_concepts"]:
+            try:
+                item["context"] = json.loads(item.pop("context_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["context"] = {}
         return article
     except HTTPException:
         raise
@@ -1763,7 +1806,7 @@ def _document_labels(cursor, document_id: int) -> list[dict[str, str]]:
     cursor.execute(
         """
         SELECT concept_name, concept_type, concept_code, concept_id,
-               match_method, confidence_score, dictionary_version
+               match_method, confidence_score, dictionary_version, context_json
         FROM extracted_concepts
         WHERE article_id = %s AND concept_code <> ''
         ORDER BY id
@@ -1780,6 +1823,7 @@ def _document_labels(cursor, document_id: int) -> list[dict[str, str]]:
             "matched_by": row.get("match_method") or "exact",
             "confidence": row.get("confidence_score"),
             "dictionary_version": row.get("dictionary_version"),
+            "context": _safe_json_object(row.get("context_json")),
         }
         for row in cursor.fetchall()
     ]
@@ -1892,7 +1936,7 @@ def _stored_ner_result(cursor, document_id: int) -> dict[str, Any]:
     cursor.execute(
         """
         SELECT concept_name AS name, concept_type AS type, concept_code AS code,
-               concept_id, match_method, confidence_score, score_type,
+               concept_id, match_method, confidence_score,
                dictionary_version, dictionary_generation, manifest_sha256,
                alias_rows_sha256, icd_chapter_code, icd_chapter_name,
                concept_start AS start, concept_end AS end
@@ -1912,8 +1956,7 @@ def _stored_ner_result(cursor, document_id: int) -> dict[str, Any]:
             "type": item["type"],
             "code": item["code"] or "",
             "label": item["name"],
-            "rule_score": item.get("confidence_score"),
-            "score_type": item.get("score_type") or "heuristic",
+            "confidence": item.get("confidence_score"),
             "dictionary_version": item.get("dictionary_version"),
             "dictionary_generation": item.get("dictionary_generation"),
             "manifest_sha256": item.get("manifest_sha256"),

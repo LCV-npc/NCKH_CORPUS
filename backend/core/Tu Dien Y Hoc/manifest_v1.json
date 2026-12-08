@@ -1,7 +1,7 @@
 {
   "schema_version": "1.1",
   "dictionary_version": "2026.11.14-cv2",
-  "generated_at": "2026-11-14T10:02:39+00:00",
+  "generated_at": "2026-11-29T16:40:01+00:00",
   "scope": [
     "Bệnh Lý",
     "Triệu Chứng",
@@ -18,10 +18,11 @@
       "sha256": "0d1413a8f48754c40ce6209d231798839ae2ca7671ca0bf9669fe38222773134",
       "count": 228
     },
-    "controlled_vocabulary": {
-      "path": "controlled_vocabulary_v1.json",
-      "sha256": "08d0dce34ebbf24973d69517402a42acbac5d28e0b464d417707cb9c23bdd32f",
-      "count": 672
+    "hierarchy_crosswalk": {
+      "path": "concept_hierarchy_crosswalk_v1.json",
+      "sha256": "6e6680abde24a82ae37793b161099131fedd82d1a05d36424fbf94769c967dfd",
+      "count": 12681,
+      "controlled_variants": 680
     }
   }
 }

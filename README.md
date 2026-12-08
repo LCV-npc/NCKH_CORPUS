@@ -358,17 +358,30 @@ backend/core/Tu Dien Y Hoc/
 ├── manifest_v1.json
 ├── icd10_v1.json
 ├── yhct_v1.json
-└── controlled_vocabulary_v1.json
+└── concept_hierarchy_crosswalk_v1.json
 ```
 
 Runtime NER của toàn hệ thống vẫn sử dụng Concept ID từ ICD-10 và YHCT.
-Controlled vocabulary phục vụ corpus NER + Concept ID mới được sinh riêng từ
-`icd10_v1.json`; YHCT không được phép tạo mapping trong artifact này. Alias runtime trong
+Controlled vocabulary phục vụ corpus NER + Concept ID được sinh từ
+`icd10_v1.json` và lưu trong `concept_hierarchy_crosswalk_v1.json`.
+Các biến thể này chỉ tham chiếu Concept ID của ICD-10. Alias runtime trong
 MySQL chỉ được nạp khi có `APPROVED`/`AUTO_APPROVED`, còn `PENDING_REVIEW` và
 `REJECTED` không ảnh hưởng highlight. API thêm Concept tùy ý vẫn bị vô hiệu
 hóa để mọi nhãn cuối có thể truy nguyên về Concept JSON chuẩn.
 
 `ner_engine.py` chuẩn hóa mục từ, đối chiếu theo ranh giới từ/cụm từ và ưu tiên cụm dài nhằm hạn chế việc khớp một phần giữa từ như `ho` trong `học` hoặc `u mô` bên trong một tên bệnh dài.
+
+Kết quả NER còn được bổ sung ngữ cảnh assertion có thể truy nguyên: `PRESENT`,
+`NEGATED`, `POSSIBLE`, `HISTORICAL`, `FAMILY_HISTORY` hoặc `HYPOTHETICAL`, cùng
+`certainty`, `experiencer`, cue và context window. Đây là luật heuristic cục bộ
+theo câu, không phải xác suất đã calibration; mention phủ định/không chắc chắn
+vẫn được trả về để review, không bị xóa khỏi kết quả nhận diện.
+
+Artifact `concept_hierarchy_crosswalk_v1.json` chứa hierarchy ICD-10 theo
+chapter/main group, quan hệ cha–thể lâm sàng của YHCT và crosswalk YHCT–ICD-10
+chỉ khi mã ICD-10 được ghi trực tiếp trong nguồn YHCT và ánh xạ đến đúng một
+Concept. `external_crosswalks` để trống cho đến khi có nguồn chính thức được
+khai báo và kiểm duyệt; hệ thống không tự suy luận mapping giữa các nguồn khác.
 
 ### Sinh corpus NER + Concept ID từ abstract
 
@@ -432,7 +445,7 @@ Review được lưu trong `expert_reviews`, gồm document, expert, quyết đ�
 | Corpus | `GET /api/articles`, `GET /api/articles/{article_id}` |
 | NER | `POST /api/ner`, `POST /api/highlight-text`, `POST /api/save-highlight` |
 | AI label | `POST /api/ai-ner`, `POST /api/ai-label`, `POST /api/ai-label/save` |
-| Dictionary | `GET /api/dictionary`, `GET /api/dictionary/status`, `POST /api/save-to-dictionary` |
+| Dictionary | `GET /api/dictionary`, `GET /api/dictionary/status`, `GET /api/dictionary/hierarchy`, `POST /api/save-to-dictionary` |
 | PDF | `POST /api/extract-pdf` |
 | Crawler PDF | `POST /api/scrape`, `POST /api/scrape/stop`, `GET /api/status`, `GET /api/crawl-logs` |
 | Crawler Tâm Anh | `POST /api/crawler/tamanh/start`, `GET /api/crawler/tamanh/status/{job_id}`, `POST /api/crawler/tamanh/stop/{job_id}` |

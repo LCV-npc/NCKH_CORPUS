@@ -205,12 +205,13 @@ class DictionarySnapshotHardeningTests(unittest.TestCase):
         self.assertTrue(ambiguous[0]["candidate_concepts"])
         self.assertEqual(ambiguous[0]["review_state"], "UNCERTAIN")
 
-    def test_controlled_variant_exposes_heuristic_score_only(self):
+    def test_controlled_variant_exposes_heuristic_confidence(self):
         _, _, entities, _ = run_ner("thể khác của nhiễm actinomyces")
         match = next(item for item in entities if item["icd_code"] == "A428")
         self.assertEqual(match["matched_by"], "grammar_variant")
-        self.assertEqual(match["rule_score"], 0.98)
-        self.assertEqual(match["score_type"], "heuristic")
+        self.assertNotIn("rule_score", match)
+        self.assertEqual(match["confidence"], 0.98)
+        self.assertNotIn("score_type", match)
         self.assertFalse(match["score_calibrated"])
 
     def test_icd_chapter_is_carried_to_runtime_entity(self):

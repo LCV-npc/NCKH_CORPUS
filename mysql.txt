@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS extracted_concepts (
     icd_chapter_name VARCHAR(255) NULL,
     concept_start INT NULL,
     concept_end INT NULL,
+    context_json LONGTEXT NULL,
 
     created_at TIMESTAMP NOT NULL
         DEFAULT CURRENT_TIMESTAMP,
@@ -118,7 +119,8 @@ COLLATE = utf8mb4_unicode_ci;
 --     ADD COLUMN manifest_sha256 CHAR(64) NULL AFTER dictionary_generation,
 --     ADD COLUMN alias_rows_sha256 CHAR(64) NULL AFTER manifest_sha256,
 --     ADD COLUMN icd_chapter_code VARCHAR(32) NULL AFTER alias_rows_sha256,
---     ADD COLUMN icd_chapter_name VARCHAR(255) NULL AFTER icd_chapter_code;
+--     ADD COLUMN icd_chapter_name VARCHAR(255) NULL AFTER icd_chapter_code,
+--     ADD COLUMN context_json LONGTEXT NULL AFTER concept_end;
 
 
 -- ============================================================

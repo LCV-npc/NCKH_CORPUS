@@ -8,7 +8,7 @@ import unicodedata
 from bisect import bisect_right
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Mapping, Optional
 
 from core.ner_dict import (
@@ -19,6 +19,7 @@ from core.ner_dict import (
     normalize_match_text,
     strip_diacritics,
 )
+from core.ner_context import annotate_entities
 
 
 @dataclass(frozen=True)
@@ -36,9 +37,11 @@ MATCH_METHOD_PRIORITY = {
     "alias": 90,
     "grammar_variant": 85,
     "headword_variant": 80,
+    "type_spelling_variant": 80,
     "clinical_form": 75,
     "accentless": 60,
 }
+_ABBREVIATION = re.compile(r"[A-ZĐ]{2,8}")
 
 
 class NEREngine:
@@ -184,6 +187,8 @@ class NEREngine:
                     matched_by = info.get("alias_type", "exact")
                     if matched_by == "canonical":
                         matched_by = "exact"
+                if matched_by == "type_spelling_variant" and re.search(r"[.!?;\r\n]", surface):
+                    continue
                 candidates.append({
                     "text": surface,
                     "start": char_start,
@@ -201,27 +206,84 @@ class NEREngine:
                     "qualifier": info.get("qualifier", ""),
                     "matched_by": matched_by,
                     "source": info.get("source", ""),
-                    "rule_score": info.get("rule_score") if info.get("rule_score") is not None else {
+                    "confidence": {
                         "exact": 1.0,
                         "alias": 0.98,
                         "grammar_variant": 0.98,
                         "clinical_form": 0.97,
                         "accentless": 0.94,
                     }.get(matched_by, 0.96),
-                    "score_type": info.get("score_type") or "heuristic",
                     "score_calibrated": bool(info.get("score_calibrated", False)),
-                    "confidence": info.get("rule_score") if info.get("rule_score") is not None else {
-                        "exact": 1.0,
-                        "alias": 0.98,
-                        "grammar_variant": 0.98,
-                        "clinical_form": 0.97,
-                        "accentless": 0.94,
-                    }.get(matched_by, 0.96),
                     "icd_chapter_code": info.get("icd_chapter_code", ""),
                     "icd_chapter_name": info.get("icd_chapter_name", ""),
+                    "icd_main_group_code": info.get("icd_main_group_code", ""),
+                    "icd_main_group_name": info.get("icd_main_group_name", ""),
+                    "parent_id": info.get("parent_id", ""),
+                    "parent_yhhd_term": info.get("parent_yhhd_term", ""),
+                    "parent_yhct_term": info.get("parent_yhct_term", ""),
+                    "icd10_code": info.get("icd10_code", ""),
                     "paired_cause_code": "",
                     "paired_cause_text": "",
                 })
+        return candidates
+
+    @staticmethod
+    def _document_abbreviations(
+        text: str, tokens: list[Token], entities: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Resolve uppercase initialisms defined as a recognized phrase (ABC)."""
+        entity_by_end = {
+            entity["end"]: entity for entity in entities
+            if entity["matched_by"] not in {"abbreviation", "accentless"}
+        }
+        definitions: dict[str, list[tuple[int, dict[str, Any] | None]]] = defaultdict(list)
+        for index, token in enumerate(tokens):
+            short = token.word
+            if index < len(short) or not _ABBREVIATION.fullmatch(short):
+                continue
+            words = tokens[index - len(short):index]
+            if not re.fullmatch(r"\s*\(\s*", text[words[-1].end:token.start]):
+                continue
+            closing = re.match(r"[^\S\r\n]*\)", text[token.end:])
+            if not closing:
+                continue
+            if any(not text[left.end:right.start].isspace() for left, right in zip(words, words[1:])):
+                continue
+            initials = "".join(word.accentless[:1] for word in words)
+            if initials != strip_diacritics(short):
+                continue
+            entity = entity_by_end.get(words[-1].end)
+            if entity and entity["start"] != words[0].start:
+                prefix = normalize_match_text(text[entity["start"]:words[0].start])
+                if entity["start"] > words[0].start or prefix not in {"bệnh", "bệnh lý"}:
+                    entity = None
+            definitions[short].append((token.end + closing.end(), entity))
+
+        aliases = {}
+        for short, matches in definitions.items():
+            first_end, first_entity = matches[0]
+            if first_entity is not None and all(
+                entity is not None and entity["concept_id"] == first_entity["concept_id"]
+                for _, entity in matches
+            ):
+                aliases[short] = (first_end, first_entity)
+
+        candidates = []
+        for token in tokens:
+            definition = aliases.get(token.word)
+            if definition is None or token.start < definition[0]:
+                continue
+            candidates.append({
+                **definition[1],
+                "text": token.word,
+                "start": token.start,
+                "end": token.end,
+                "token_count": 1,
+                "matched_by": "abbreviation",
+                "source": "document_definition",
+                "confidence": 0.96,
+                "score_calibrated": False,
+            })
         return candidates
 
     def _fuzzy_index(
@@ -494,6 +556,8 @@ class NEREngine:
                 "tone_log": [],
                 "np_matches": [],
                 "preprocessed_text": "",
+                "context_enabled": True,
+                "context_summary": {"assertion_counts": {}, "uncertain_count": 0},
                 "snapshot_generation": snapshot.generation,
                 "dictionary": get_dictionary_metadata(snapshot),
             }
@@ -504,6 +568,17 @@ class NEREngine:
             else None
         )
         entities = self._resolve_overlaps(self._candidates(text, tokens, snapshot, normalized_sources))
+        abbreviations = self._document_abbreviations(text, tokens, entities)
+        if abbreviations:
+            # Preserve resolved dictionary spans, including explicit aliases.
+            entities = sorted(
+                entities + [
+                    alias for alias in abbreviations
+                    if not any(alias["start"] < entity["end"] and entity["start"] < alias["end"] for entity in entities)
+                ],
+                key=lambda entity: entity["start"],
+            )
+        entities = annotate_entities(text, entities)
         suggestions = []
         if include_suggestions:
             suggestions = [
@@ -520,6 +595,15 @@ class NEREngine:
             "tone_log": [],
             "np_matches": [],
             "preprocessed_text": text,
+            "context_enabled": True,
+            "context_summary": {
+                "assertion_counts": dict(
+                    Counter(str(item.get("assertion") or "PRESENT") for item in entities)
+                ),
+                "uncertain_count": sum(
+                    item.get("certainty") == "UNCERTAIN" for item in entities
+                ),
+            },
             "snapshot_generation": snapshot.generation,
             "dictionary": get_dictionary_metadata(snapshot),
         }
@@ -567,8 +651,14 @@ def _build_mark(entity: dict[str, Any]) -> str:
     tooltip = f"{category} | Mã: {code}"
     if label and normalize_match_text(label) != normalize_match_text(entity["text"]):
         tooltip += f" | {label}"
+    assertion = str(entity.get("assertion") or "PRESENT")
+    certainty = str(entity.get("certainty") or "CERTAIN")
+    if assertion != "PRESENT":
+        tooltip += f" | Ngữ cảnh: {assertion}"
     return (
         '<mark class="concept-highlight" '
+        f'data-assertion="{html.escape(assertion, quote=True)}" '
+        f'data-certainty="{html.escape(certainty, quote=True)}" '
         f'style="background:{get_color(category)};padding:2px 5px;border-radius:4px;font-weight:600;" '
         f'title="{html.escape(tooltip, quote=True)}">{html.escape(entity["text"])}</mark>'
     )
@@ -588,6 +678,8 @@ def run_ner(
             "engine": "rule_dictionary_v2", "dictionary": get_dictionary_metadata(snapshot),
             "snapshot_generation": snapshot.generation,
             "exact_count": 0, "alias_count": 0, "accentless_count": 0,
+            "context_enabled": True,
+            "context_summary": {"assertion_counts": {}, "uncertain_count": 0},
             "suggestions": [],
         }
     result = ner_with_fuzzy(
@@ -629,12 +721,21 @@ def run_ner(
             "canonical_term": entity.get("canonical_term", entity["icd_label_vn"]),
             "matched_by": entity["matched_by"],
             "source": entity.get("source", ""),
-            "rule_score": entity.get("rule_score", entity.get("confidence")),
-            "score_type": entity.get("score_type", "heuristic"),
             "score_calibrated": entity.get("score_calibrated", False),
             "confidence": entity.get("confidence", 1.0),
+            "assertion": entity.get("assertion", "PRESENT"),
+            "certainty": entity.get("certainty", "CERTAIN"),
+            "experiencer": entity.get("experiencer", "PATIENT"),
+            "context_confidence": entity.get("context_confidence", 0.95),
+            "context_cues": entity.get("context_cues", []),
             "icd_chapter_code": entity.get("icd_chapter_code", ""),
             "icd_chapter_name": entity.get("icd_chapter_name", ""),
+            "icd_main_group_code": entity.get("icd_main_group_code", ""),
+            "icd_main_group_name": entity.get("icd_main_group_name", ""),
+            "parent_id": entity.get("parent_id", ""),
+            "parent_yhhd_term": entity.get("parent_yhhd_term", ""),
+            "parent_yhct_term": entity.get("parent_yhct_term", ""),
+            "icd10_code": entity.get("icd10_code", ""),
             "start": entity["start"],
             "end": entity["end"],
         })
@@ -651,6 +752,8 @@ def run_ner(
         "np_count": 0,
         "suggestions_enabled": include_suggestions,
         "suggestions": result.get("suggestions", []),
+        "context_enabled": result.get("context_enabled", True),
+        "context_summary": result.get("context_summary", {}),
         **counts,
     }
     return "".join(pieces), concepts, entities, preprocessing_log

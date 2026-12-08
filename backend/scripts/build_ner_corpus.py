@@ -171,19 +171,12 @@ def _convert_entities(text: str, raw_entities: list[dict[str, Any]]) -> tuple[li
             "start": start,
             "end": end,
             "concept_id": concept_id,
-            "source_concept_id": concept_id,
             "concept_code": str(raw.get("icd_code") or "").strip(),
             "display_code": str(raw.get("display_code") or "").strip(),
             "canonical_term": str(raw.get("canonical_term") or "").strip(),
             "entity_type": category,
             "match_method": str(raw.get("matched_by") or "exact").strip(),
-            "rule_score": raw.get("rule_score"),
-            "score_type": str(raw.get("score_type") or "heuristic"),
-            "score_calibrated": bool(raw.get("score_calibrated", False)),
             "status": "ACTIVE",
-            "dictionary_source": "icd10_v1.json",
-            "icd_chapter_code": str(raw.get("icd_chapter_code") or "").strip(),
-            "icd_chapter_name": str(raw.get("icd_chapter_name") or "").strip(),
         })
 
     return sorted(entities, key=lambda item: (item["start"], item["end"], item["concept_id"])), skipped

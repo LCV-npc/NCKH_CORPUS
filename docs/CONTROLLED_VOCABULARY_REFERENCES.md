@@ -25,9 +25,9 @@ matched_by:     grammar_variant
 
 Runtime tự sinh các dạng bỏ prefix được khai báo rõ trong artifact: `các X`/`những X` → `X` (grammar variant) và `Bệnh lý X` → `X` (headword variant). Phần còn lại phải có ít nhất hai token, không được tạo mapping đa Concept và không được làm thay đổi Concept ID. `một X`, word reordering, synonym tự do, fuzzy, embedding và semantic similarity không nằm trong lớp tự động này.
 
-`grammar_variant` có `rule_score=0.98`, còn `headword_variant` có `rule_score=0.97`. Đây là điểm heuristic deterministic, không phải xác suất hay confidence đã calibration.
+`grammar_variant` và `headword_variant` được nhận diện bằng luật deterministic. Confidence của kết quả chỉ là điểm heuristic, không phải xác suất đã calibration.
 
-Các variant được sinh thành artifact `backend/core/Tu Dien Y Hoc/controlled_vocabulary_v1.json` bởi `backend/core/dictionary_builder.py`, với `icd10_v1.json` là Concept authority duy nhất. Artifact lưu thêm `rule_id`, `entity_type`, `status`, `source_concept_id` và provenance để dùng cho corpus NER + Concept ID; sau đó được kiểm tra qua `manifest_v1.json`/SHA-256 khi load. `backend/core/ner_engine.py` dùng chúng như một exact dictionary entry, giữ offset của văn bản gốc và ưu tiên longest-match. `dictionary_alias_candidates` chỉ lưu evidence/metrics từ corpus: grammar/headword variant có trạng thái `AUTO_APPROVED`; fuzzy/ambiguous có trạng thái `PENDING_REVIEW` và không được highlight.
+Các variant do `backend/core/dictionary_builder.py` sinh từ `icd10_v1.json` nằm tại `controlled_vocabulary.entries` trong `concept_hierarchy_crosswalk_v1.json`. Artifact giữ thông tin khớp từ điển, Concept ID và trạng thái hoạt động. Runtime kiểm tra SHA-256 qua `manifest_v1.json` khi nạp dữ liệu. `backend/core/ner_engine.py` dùng các mục này để khớp cụm từ và giữ offset gốc. `dictionary_alias_candidates` lưu evidence và metrics từ corpus. Grammar/headword variant có trạng thái `AUTO_APPROVED`, còn fuzzy/ambiguous có trạng thái `PENDING_REVIEW` và chỉ dùng để gợi ý.
 
 ## 2. Các bài báo áp dụng kỹ thuật liên quan
 

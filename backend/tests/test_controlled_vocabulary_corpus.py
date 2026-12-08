@@ -5,12 +5,43 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.ner_dict import DICT_DIR
+from core.ner_dict import DICT_DIR, HIERARCHY_CROSSWALK_PATH
 from core.ner_engine import run_ner
 from scripts.build_ner_corpus import build_corpus
 
 
 class ControlledVocabularyCorpusTests(unittest.TestCase):
+    def test_type_spellings_map_to_distinct_icd_categories(self):
+        cases = {
+            "Đái tháo đường týp I": "E10",
+            "Đái tháo đường típ 1": "E10",
+            "Đái tháo đường típ II": "E11",
+            "Đái tháo đường týp 2": "E11",
+        }
+        for phrase, code in cases.items():
+            with self.subTest(phrase=phrase):
+                text = f"Ghi nhận {phrase}."
+                _, _, entities, _ = run_ner(text, include_suggestions=False)
+                self.assertEqual([(phrase, f"ICD10:{code}:base", "type_spelling_variant")], [
+                    (entity["text"], entity["concept_id"], entity["matched_by"]) for entity in entities
+                ])
+        for text in ("Đái tháo đường típ III.", "Đái tháo đường. Típ 2"):
+            _, _, entities, _ = run_ner(text, include_suggestions=False)
+            self.assertFalse(any(entity["icd_code"] in {"E10", "E11"} for entity in entities))
+
+    def test_abbreviation_requires_a_local_unambiguous_definition(self):
+        text = "THA. Tăng huyết áp (THA). Không có THA. Từ tha viết thường."
+        _, _, entities, _ = run_ner(text, include_suggestions=False, allowed_sources={"ICD10"})
+        abbreviations = [entity for entity in entities if entity["source"] == "document_definition"]
+        self.assertEqual(1, len(abbreviations))
+        match = abbreviations[0]
+        self.assertEqual("ICD10:I10:base", match["concept_id"])
+        self.assertEqual("NEGATED", match["assertion"])
+        self.assertEqual("THA", text[match["start"]:match["end"]])
+        for text in ("Có THA.", "Tăng huyết áp (THA). Tổng hợp ảnh (THA). Ghi nhận THA."):
+            _, _, entities, _ = run_ner(text, include_suggestions=False)
+            self.assertFalse(any(entity["source"] == "document_definition" for entity in entities))
+
     def test_corpus_source_filter_runs_icd10_before_conflict_resolution(self):
         yhct = json.loads((DICT_DIR / "yhct_v1.json").read_text(encoding="utf-8"))
         term = next(
@@ -29,8 +60,8 @@ class ControlledVocabularyCorpusTests(unittest.TestCase):
         self.assertTrue(all(entity["concept_id_source"] == "ICD10" for entity in entities))
 
     def test_controlled_vocabulary_is_icd10_anchored_and_traceable(self):
-        path = DICT_DIR / "controlled_vocabulary_v1.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        hierarchy = json.loads(HIERARCHY_CROSSWALK_PATH.read_text(encoding="utf-8"))
+        payload = hierarchy["controlled_vocabulary"]
 
         self.assertEqual(payload["source"]["dictionaries"], ["icd10_v1.json"])
         self.assertTrue(payload["entries"])
@@ -40,12 +71,17 @@ class ControlledVocabularyCorpusTests(unittest.TestCase):
                 self.assertTrue(entry["canonical_term"])
                 self.assertTrue(entry["concept_id"].startswith("ICD10:"))
                 self.assertEqual(entry["concept_id_source"], "ICD10")
-                self.assertTrue(entry["rule_id"])
-                self.assertEqual(entry["score_type"], "heuristic")
-                self.assertFalse(entry["score_calibrated"])
-                self.assertGreaterEqual(len(entry["normalized_form"].split()), 2)
-                self.assertFalse(entry["normalized_form"].startswith("các "))
-                self.assertFalse(entry["normalized_form"].startswith("những "))
+                for removed_field in (
+                    "normalized_form",
+                    "rule_id",
+                    "score_calibrated",
+                    "dictionary_source",
+                    "source_concept_id",
+                    "dictionary_file",
+                    "icd_chapter_code",
+                    "icd_chapter_name",
+                ):
+                    self.assertNotIn(removed_field, entry)
 
     def test_build_corpus_keeps_surface_canonical_concept_and_bio_outputs(self):
         rows = [
