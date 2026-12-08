@@ -860,6 +860,19 @@ body.auth-mode > .main-content { display: none; }
 .ner-suggestion-card { display: grid; gap: 3px; padding: 9px 10px; border: 1px dashed #f59e0b; border-radius: 6px; background: #fffbeb; color: var(--text-2); font-size: 12px; }
 .ner-suggestion-card strong { color: #92400e; }
 .ner-suggestion-card span, .ner-suggestion-card small { color: var(--text-3); font-size: 11px; }
+.ner-suggestion-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ner-suggestion-header strong { color: #78350f; font-size: 13px; }
+.ner-suggestion-card .ner-review-badge { flex: none; padding: 3px 7px; border-radius: 999px; background: #fef3c7; color: #92400e; font-size: 10px; font-weight: 700; }
+.icd10-candidate-list { display: grid; gap: 7px; margin: 8px 0 4px; padding: 0; list-style: none; }
+.icd10-candidate { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: start; gap: 9px; padding: 9px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; }
+.ner-suggestion-card .icd10-candidate-rank { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e0f2fe; color: #075985; font-size: 11px; font-weight: 700; }
+.icd10-candidate-main { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.icd10-candidate-main strong { color: var(--text); font-size: 12px; }
+.ner-suggestion-card .icd10-candidate-main span { color: var(--text-2); font-size: 11px; }
+.ner-suggestion-card .icd10-candidate-score { min-width: 84px; color: #075985; text-align: right; font-size: 11px; font-weight: 700; line-height: 1.4; }
+.ner-legacy-candidates { margin: 8px 0 3px; line-height: 1.5; overflow-wrap: anywhere; }
+.ner-suggestion-card em { margin-top: 5px; font-size: 11px; color: #92400e; }
+@media (max-width: 560px) { .icd10-candidate { grid-template-columns: 24px minmax(0, 1fr); } .ner-suggestion-card .icd10-candidate-score { grid-column: 2; text-align: left; } }
 .ner-suggestion-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .ner-suggestion-action { border: 1px solid #f59e0b; border-radius: 5px; background: #fffaf0; color: #9a3412; cursor: pointer; font: inherit; font-size: 12px; padding: 4px 8px; }
 .ner-suggestion-action:hover { background: #ffedd5; }

@@ -1147,13 +1147,15 @@ async function selectArticle(id) {
     btnNer.className = "btn-ner active";
     btnNer.textContent = "Hide annotation";
     textBody.innerHTML = article.highlighted_html;
-    nerStatus.textContent = "✅ Annotated";
+    const reviewCount = (article.icd10_suggestions || []).length || (article.ner_suggestions || []).length;
+    nerStatus.textContent = reviewCount ? `✅ Đã gán nhãn · ${reviewCount} gợi ý cần xem xét` : "✅ Đã gán nhãn";
     legend.style.display  = "flex";
     btnSave.style.display = "";
     if (article.matched_concepts?.length) {
       renderEntities(article.matched_concepts);
       entPanel.style.display = "";
     }
+    renderNerSuggestions(article.ner_suggestions || [], article.icd10_suggestions || []);
   } else {
     // Show raw text
     textBody.innerHTML = article.abstract ? escapeHtml(article.abstract).replace(/\n/g, "<br>") : "<em>Không có nội dung tóm tắt.</em>";
@@ -1208,6 +1210,7 @@ async function toggleNer() {
       article.highlighted_html = result.highlighted_html;
       article.matched_concepts = result.matched_concepts || [];
       article.ner_suggestions = result.suggestions || [];
+      article.icd10_suggestions = result.icd10_suggestions || [];
       article.ner_note         = result.note || "";
       isNerActive = true;
 
@@ -1218,14 +1221,15 @@ async function toggleNer() {
       document.getElementById("btnSaveNer").style.display = "";
 
       const count = (result.matched_concepts || []).length;
+      const suggestionCount = (article.icd10_suggestions.length || article.ner_suggestions.length);
       nerStatus.textContent = count > 0
-        ? `✅ Found ${count} entities`
-        : "ℹ️ No medical entities found";
+        ? `✅ ${count} thực thể${suggestionCount ? ` · ${suggestionCount} gợi ý cần xem xét` : ""}`
+        : suggestionCount ? `⚠️ ${suggestionCount} gợi ý cần xem xét` : "ℹ️ Không tìm thấy thực thể y khoa";
 
       // Preprocessing log
       const preprocLog = result.preprocessing_log;
       _renderPreprocLog(preprocLog, 'preprocPanel', 'preprocBody');
-      renderNerSuggestions(result.suggestions || []);
+      renderNerSuggestions(article.ner_suggestions, article.icd10_suggestions);
 
       if (count > 0) {
         renderEntities(result.matched_concepts);
@@ -1273,28 +1277,57 @@ function renderEntities(concepts) {
     }).join("");
 }
 
-function renderNerSuggestions(suggestions) {
+function renderNerSuggestions(suggestions, icd10Suggestions = []) {
   const panel = document.getElementById("nerSuggestionsPanel");
   const grid = document.getElementById("nerSuggestionsGrid");
   if (!panel || !grid) return;
-  if (!Array.isArray(suggestions) || suggestions.length === 0) {
+  const legacy = Array.isArray(suggestions) ? suggestions : [];
+  const ranked = Array.isArray(icd10Suggestions) ? icd10Suggestions : [];
+  if (legacy.length === 0 && ranked.length === 0) {
     panel.style.display = "none";
     grid.innerHTML = "";
     return;
   }
+  const key = item => `${item.start}:${item.end}`;
+  const rankedBySpan = new Map(ranked.map(item => [key(item), item]));
+  const seen = new Set();
+  const items = legacy.map(item => {
+    const spanKey = key(item);
+    seen.add(spanKey);
+    return { legacy: item, ranked: rankedBySpan.get(spanKey) || null };
+  });
+  ranked.forEach(item => {
+    if (!seen.has(key(item))) items.push({ legacy: null, ranked: item });
+  });
+  items.sort((a, b) => (a.ranked || a.legacy).start - (b.ranked || b.legacy).start);
   panel.style.display = "";
-  grid.innerHTML = suggestions.map(item => {
-    const candidates = (item.candidate_concepts || []).map(candidate => {
+  grid.innerHTML = items.map(({ legacy: old, ranked: current }) => {
+    const item = current || old;
+    const candidates = current && Array.isArray(current.candidates) ? current.candidates : [];
+    const rankedHtml = candidates.length ? `<ol class="icd10-candidate-list">${candidates.slice(0, 3).map((candidate, index) => {
+      const score = Number(candidate.rank_score);
+      const scoreText = Number.isFinite(score) ? score.toFixed(3).replace(".", ",") : "—";
+      const method = candidate.score_type === "weak_ranker" ? "Ranker weak" : "Trigram ký tự";
+      const source = candidate.term_source || candidate.source?.document || "Nguồn chưa ghi";
+      return `<li class="icd10-candidate">
+        <span class="icd10-candidate-rank">${index + 1}</span>
+        <div class="icd10-candidate-main">
+          <strong>${escapeHtml(candidate.canonical_term || "Tên chưa có")}</strong>
+          <span>${candidate.concept_code ? `Mã ${escapeHtml(candidate.concept_code)} · ` : ""}${escapeHtml(candidate.concept_id || "Không có concept ID")}${candidate.name_en ? ` · ${escapeHtml(candidate.name_en)}` : ""}</span>
+          <small>Khớp gần: ${escapeHtml(candidate.matched_surface || "—")} · Nguồn: ${escapeHtml(source)}</small>
+        </div>
+        <span class="icd10-candidate-score" title="Điểm xếp hạng, không phải xác suất">${escapeHtml(method)}<br>${scoreText}</span>
+      </li>`;
+    }).join("")}</ol>` : "";
+    const legacyCandidates = !rankedHtml && old ? (old.candidate_concepts || []).map(candidate => {
       const code = candidate.concept_code ? ` · ${escapeHtml(candidate.concept_code)}` : "";
-      return `${escapeHtml(candidate.canonical_term || candidate.concept_id || "Unknown concept")}${code}`;
-    }).join("<br>") || "Không có Concept duy nhất";
-    const confidence = Number(item.confidence);
-    const score = Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : "—";
+      return `${escapeHtml(candidate.canonical_term || candidate.concept_id || "Concept chưa rõ")}${code}`;
+    }).join("<br>") : "";
     return `<div class="ner-suggestion-card">
-      <strong>${escapeHtml(item.text || "")}</strong>
-      <span>${escapeHtml(item.matched_by || "uncertain")} · confidence ${score}</span>
-      <small>${candidates}</small>
-      <em>Chỉ là gợi ý; không tự động highlight hoặc gán Concept.</em>
+      <div class="ner-suggestion-header"><strong>${escapeHtml(item.mention || item.text || "")}</strong><span class="ner-review-badge">Cần xem xét</span></div>
+      <small>Vị trí ${Number.isInteger(item.start) ? item.start : "—"}–${Number.isInteger(item.end) ? item.end : "—"}${old?.matched_by ? ` · ${escapeHtml(old.matched_by)}` : ""}</small>
+      ${rankedHtml || `<div class="ner-legacy-candidates">${legacyCandidates || "Chưa có concept phù hợp để gợi ý."}</div>`}
+      <em>Gợi ý chưa xác nhận · Không tự gán mã ICD-10</em>
     </div>`;
   }).join("");
 }
