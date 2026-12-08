@@ -9,6 +9,7 @@ import re
 import smtplib
 import time
 from collections import Counter, defaultdict, deque
+from functools import lru_cache
 from email.message import EmailMessage
 from pathlib import Path
 from datetime import datetime
@@ -19,6 +20,8 @@ import mysql.connector
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Form, Request
 from pydantic import BaseModel, ConfigDict, Field
 from core.ner_engine import ner_with_fuzzy, run_ner
+from core.icd10_normalizer import ICD10Normalizer
+from core.ner_context import _bounded_sentence
 from core.ner_dict import (
     DICT_DIR,
     DictionaryError,
@@ -112,6 +115,11 @@ class AiLabelRequest(BaseModel):
 
 class XLMRNERRequest(BaseModel):
     text: str = Field(..., max_length=MAX_API_TEXT_CHARS)
+
+
+class ICD10NormalizeRequest(BaseModel):
+    mention: str = Field(..., min_length=2, max_length=300)
+    sentence: str = Field(..., min_length=2, max_length=2000)
 
 class SaveAiLabelRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -717,6 +725,7 @@ def highlight_text_endpoint(req: HighlightRequest, _: dict[str, Any] = Depends(_
         "highlighted_html":  highlighted,
         "matched_concepts":  concepts,
         "suggestions":       suggestions,
+        "icd10_suggestions": _icd10_review_suggestions(req.text, suggestions),
         "note":              note,
         "preprocessing_log": preproc_log,
     }
@@ -765,8 +774,85 @@ def ner_endpoint(req: NerRequest, _: dict[str, Any] = Depends(_require_admin)):
         "note":              note or None,
         "matched_concepts":  concepts,
         "suggestions":       suggestions,
+        "icd10_suggestions": _icd10_review_suggestions(req.text, suggestions),
         "preprocessing_log": preproc_log,
     }
+
+
+@lru_cache(maxsize=2)
+def _icd10_normalizer_for_mtime(mtime_ns: int) -> ICD10Normalizer:
+    del mtime_ns
+    return ICD10Normalizer()
+
+
+def _pilot_icd10_ranker(normalizer: ICD10Normalizer):
+    report_path = Path(os.getenv("NCKH_ICD10_PILOT_REPORT", str(TEXT_ROOT / "icd10_normalization_pilot.json")))
+    if not report_path.is_absolute():
+        report_path = Path(__file__).resolve().parents[1] / report_path
+    if not report_path.is_file():
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Cannot load ICD-10 pilot report: %s", report_path)
+        return None
+    weights = report.get("training", {}).get("feature_weights")
+    if (report.get("dictionary_version") != normalizer.version
+            or report.get("crosswalk_sha256") != hashlib.sha256(HIERARCHY_CROSSWALK_PATH.read_bytes()).hexdigest()
+            or report.get("model_selection", {}).get("selected") != "weak_ranker"
+            or not isinstance(weights, list) or len(weights) != 4):
+        return None
+    import numpy as np
+    from scripts.run_icd10_normalization_pilot import WeakRanker
+    return WeakRanker(np.asarray(weights, dtype=float))
+
+
+def _icd10_review_suggestions(text: str, suggestions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich unresolved NER prompts with review-only ICD-10 candidates."""
+    if not suggestions:
+        return []
+    try:
+        normalizer = _icd10_normalizer_for_mtime(HIERARCHY_CROSSWALK_PATH.stat().st_mtime_ns)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        logger.exception("Cannot enrich NER suggestions with ICD-10 candidates")
+        return []
+    ranker = _pilot_icd10_ranker(normalizer)
+    results = []
+    for suggestion in suggestions[:20]:
+        if not any(str(c.get("concept_id", "")).startswith("ICD10:")
+                   and c.get("entity_type") == "Bệnh Lý"
+                   for c in suggestion.get("candidate_concepts", [])):
+            continue
+        start, end = suggestion.get("start"), suggestion.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) or not (0 <= start < end <= len(text)):
+            continue
+        mention = text[start:end]
+        if len(normalizer.exact.get(normalize_match_text(mention), ())) == 1:
+            continue
+        left, right = _bounded_sentence(text, start, end)
+        item = normalizer.suggest(mention, text[left:right], ranker=ranker)
+        item.update({"start": start, "end": end})
+        results.append(item)
+    return results
+
+
+@router.post("/api/normalize-icd10")
+def normalize_icd10_endpoint(req: ICD10NormalizeRequest, _: dict[str, Any] = Depends(_require_admin)):
+    """Return up to three unconfirmed concepts for a disease span and its sentence."""
+    try:
+        normalizer = _icd10_normalizer_for_mtime(HIERARCHY_CROSSWALK_PATH.stat().st_mtime_ns)
+        normalized = normalize_match_text(req.mention)
+        if f" {normalized} " not in f" {normalize_match_text(req.sentence)} ":
+            raise HTTPException(status_code=422, detail="Cụm bệnh phải xuất hiện trong câu.")
+        if len(normalizer.exact.get(normalized, ())) == 1:
+            return {"mention": req.mention, "status": "DETERMINISTIC_MAPPING_AVAILABLE",
+                    "auto_applied": False, "candidates": [], "dictionary_version": normalizer.version}
+        ranker = _pilot_icd10_ranker(normalizer)
+        result = normalizer.suggest(req.mention, req.sentence, ranker=ranker)
+        result["ranker_available"] = ranker is not None
+        return result
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=503, detail=f"ICD-10 normalizer unavailable: {exc}") from exc
 
 
 @router.post("/api/ai-ner")
